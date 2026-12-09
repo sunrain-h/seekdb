@@ -55,6 +55,8 @@ extern "C" int   seekdb_cuvs_search(void *handle, const float *query, long nq, l
 extern "C" void  seekdb_cuvs_free(void *handle);
 extern "C" int seekdb_cuvs_serialize(void *handle, const char *filename);
 extern "C" void *seekdb_cuvs_deserialize(const char *filename, long n, long dim);
+extern "C" int seekdb_cuvs_can_get_dataset(void);
+extern "C" int seekdb_cuvs_get_dataset(void *handle, float *out, long n, long dim);
 #else
 // GPU backend not compiled in (OB_BUILD_CUVS=OFF): inert stubs so oblib links
 // without libseekdb_cuvs_bridge.so. ob_cuvs_enabled() is false, so these are
@@ -65,6 +67,8 @@ static int   seekdb_cuvs_search(void *, const float *, long, long, unsigned int 
 static void  seekdb_cuvs_free(void *) {}
 static int seekdb_cuvs_serialize(void *, const char *) { return -1; }
 static void *seekdb_cuvs_deserialize(const char *, long, long) { return nullptr; }
+static int seekdb_cuvs_can_get_dataset(void) { return 0; }
+static int seekdb_cuvs_get_dataset(void *, float *, long, long) { return -1; }
 #endif
 
 namespace oceanbase {
@@ -168,10 +172,21 @@ static void ob_cuvs_register(void *key, const float *vectors, const int64_t *ids
 // Buffer vectors arriving via add_index. Plain HNSW builds BOTH its delta and its
 // snapshot incrementally via add_index (one row at a time), so this is where the
 // real data flows -- unlike build_index which is only used by the HNSW_SQ bulk path.
+// Probe counters: split the DDL into scan / build / snapshot-write phases.
+static int64_t g_cuvs_add_first_us = 0;
+static int64_t g_cuvs_add_last_us = 0;
+static int64_t g_cuvs_add_calls = 0;
+
 static void ob_cuvs_add(void *key, const float *vectors, const int64_t *ids,
                         int dim, int size) {
   if (vectors == nullptr || ids == nullptr || dim <= 0 || size <= 0) { return; }
   std::lock_guard<std::mutex> guard(g_ob_cuvs_mu);
+  {
+    const int64_t now_us = ObTimeUtility::current_time();
+    if (g_cuvs_add_first_us == 0) { g_cuvs_add_first_us = now_us; }
+    g_cuvs_add_last_us = now_us;
+    ++g_cuvs_add_calls;
+  }
   ObCuvsEntry *&slot = g_ob_cuvs_reg[key];
   if (slot == nullptr) { slot = new ObCuvsEntry(); slot->dim_ = dim; }
   if (slot->dim_ == 0) { slot->dim_ = dim; }
@@ -415,8 +430,14 @@ static bool ob_cuvs_serialize(void *key, std::ostream &out, int &ret) {
   const uint64_t graph_bytes = static_cast<uint64_t>(::ftello(graph.file_));
   ::rewind(graph.file_);
   const int64_t build_us = ObTimeUtility::current_time() - start_us;
+  const int64_t after_build_us = ObTimeUtility::current_time();
   const int32_t dim32 = ent->dim_;
-  const int32_t reserved = 0;
+  /* The CAGRA index already owns a device copy of the dataset, so when the
+   * loaded hipVS exposes cuvsCagraIndexGetDataset the snapshot can skip the
+   * duplicate vector payload (256 MB at 256d) and recover it on load. The
+   * `reserved` header field records which layout was written. */
+  const bool store_vecs = (seekdb_cuvs_can_get_dataset() == 0);
+  const int32_t reserved = store_vecs ? 0 : 1;
   const int64_t n64 = static_cast<int64_t>(n);
   if (!ob_cuvs_write(out, OB_CUVS_SNAPSHOT_MAGIC, sizeof(OB_CUVS_SNAPSHOT_MAGIC)) ||
       !ob_cuvs_write(out, &graph_bytes, sizeof(graph_bytes)) ||
@@ -424,11 +445,13 @@ static bool ob_cuvs_serialize(void *key, std::ostream &out, int &ret) {
       !ob_cuvs_write(out, &reserved, sizeof(reserved)) ||
       !ob_cuvs_write(out, &n64, sizeof(n64)) ||
       !ob_cuvs_write(out, ent->buf_ids_.data(), n * sizeof(int64_t)) ||
-      !ob_cuvs_write(out, ent->buf_vecs_.data(), ent->buf_vecs_.size() * sizeof(float))) {
+      (store_vecs &&
+       !ob_cuvs_write(out, ent->buf_vecs_.data(), ent->buf_vecs_.size() * sizeof(float)))) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("[OBVSAG][cuVS] failed to write snapshot stream", K(ret), KP(key), K(n));
     return true;
   }
+  const int64_t after_meta_us = ObTimeUtility::current_time();
   std::vector<char> chunk(65536);
   uint64_t remaining = graph_bytes;
   while (remaining > 0) {
@@ -440,7 +463,15 @@ static bool ob_cuvs_serialize(void *key, std::ostream &out, int &ret) {
     remaining -= bytes;
   }
   LOG_INFO("[OBVSAG][cuVS] serialized GPU CAGRA snapshot", KP(key), K(n), K(dim32),
-           K(built), K(build_us), K(graph_bytes));
+           K(built), K(build_us), K(graph_bytes),
+           "scan_us", (g_cuvs_add_first_us == 0 ? 0 : (g_cuvs_add_last_us - g_cuvs_add_first_us)),
+           "add_calls", g_cuvs_add_calls,
+           "gap_us", (g_cuvs_add_last_us == 0 ? 0 : (start_us - g_cuvs_add_last_us)),
+           "meta_us", (after_meta_us - after_build_us),
+           "graph_us", (ObTimeUtility::current_time() - after_meta_us));
+  g_cuvs_add_first_us = 0;
+  g_cuvs_add_last_us = 0;
+  g_cuvs_add_calls = 0;
   return true;
 }
 
@@ -455,7 +486,7 @@ static int ob_cuvs_deserialize(void *key, int expected_dim, std::istream &in) {
       !ob_cuvs_read(in, &reserved, sizeof(reserved)) || !ob_cuvs_read(in, &n64, sizeof(n64))) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("[OBVSAG][cuVS] truncated snapshot header", K(ret), KP(key));
-  } else if (dim32 <= 0 || dim32 != expected_dim || reserved != 0 || n64 <= 0 ||
+  } else if (dim32 <= 0 || dim32 != expected_dim || (reserved != 0 && reserved != 1) || n64 <= 0 ||
              n64 > UINT32_MAX ||
              static_cast<uint64_t>(n64) > std::numeric_limits<size_t>::max() / sizeof(float) / dim32 ||
              graph_bytes == 0 || graph_bytes > static_cast<uint64_t>(INT64_MAX)) {
@@ -469,7 +500,8 @@ static int ob_cuvs_deserialize(void *key, int expected_dim, std::istream &in) {
     ent->buf_ids_.resize(n);
     ent->buf_vecs_.resize(n * static_cast<size_t>(dim32));
     if (!ob_cuvs_read(in, ent->buf_ids_.data(), n * sizeof(int64_t)) ||
-        !ob_cuvs_read(in, ent->buf_vecs_.data(), ent->buf_vecs_.size() * sizeof(float))) {
+        (reserved == 0 &&
+         !ob_cuvs_read(in, ent->buf_vecs_.data(), ent->buf_vecs_.size() * sizeof(float)))) {
       delete ent;
       ret = OB_ERR_UNEXPECTED;
       LOG_WARN("[OBVSAG][cuVS] truncated snapshot payload", K(ret), KP(key), K(n64));
@@ -493,6 +525,15 @@ static int ob_cuvs_deserialize(void *key, int expected_dim, std::istream &in) {
         return ret;
       }
       ent->bridge_ = ob_cuvs_wrap(job.handle_);
+      if (reserved == 1 &&
+          seekdb_cuvs_get_dataset(ent->bridge_.get(), ent->buf_vecs_.data(),
+                                  static_cast<long>(n), dim32) != 0) {
+        delete ent;
+        ret = OB_ERR_VSAG_RETURN_ERROR;
+        LOG_WARN("[OBVSAG][cuVS] failed to recover the dataset from the CAGRA index",
+                 K(ret), KP(key), K(n64), K(dim32));
+        return ret;
+      }
       ent->built_n_ = n;
       ent->ids_ = ent->buf_ids_;
       {

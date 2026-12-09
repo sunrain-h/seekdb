@@ -25,6 +25,13 @@ int   seekdb_cuvs_search(void* handle, const float* query, long nq, long topk,
 void  seekdb_cuvs_free(void* handle);
 int seekdb_cuvs_serialize(void* handle, const char* filename);
 void* seekdb_cuvs_deserialize(const char* filename, long n, long dim);
+/* The CAGRA index keeps a device copy of the dataset, so a snapshot does not
+ * need to store the raw vectors a second time. can_get_dataset() reports whether
+ * the loaded hipVS build exposes cuvsCagraIndexGetDataset (resolved at runtime,
+ * so a build without it keeps the old behaviour); get_dataset() copies the device
+ * dataset back to host memory as row-major f32 (n x dim). */
+int seekdb_cuvs_can_get_dataset(void);
+int seekdb_cuvs_get_dataset(void* handle, float* out, long n, long dim);
 #ifdef __cplusplus
 }
 #endif
