@@ -1,10 +1,6 @@
-# OceanBase seekdb · AMD CAGRA 索引优化（20/20）
+# seekdb 在 AMD GPU 上的 CAGRA 索引优化
 
-本项目基于 OceanBase × AMD 赛题的 V5 冻结基线，在 AMD Radeon GPU 上优化 seekdb 的向量索引构建与检索。通过 SQL 创建 `lib=cuvs` 索引时，seekdb 使用 hipVS/cuVS CAGRA 建图，并将索引快照持久化。
-
-- 正式评测得分 **20/20**，原提测提交为 `65af64fba3c0ea171f4e3fa51b29e3cc2934ae9b`。
-- 冻结基线 `634888d9b037153fa143d2c913ba4b25503e1d62`。[查看基线源码](https://github.com/zihaomu/seekdb/tree/634888d9b037153fa143d2c913ba4b25503e1d62)
-- 公开分支收录提测源码和本说明。上游项目介绍见 [seekdb README（中文）](README_CN.md)。
+这项优化面向 AMD Radeon GPU 上的 seekdb 向量索引。通过 SQL 创建 `lib=cuvs` 索引时，seekdb 使用 hipVS/cuVS CAGRA 建图。本分支调整建图迭代次数与搜索参数，并减少快照写入时的重复数据。
 
 ## 优化内容
 
@@ -16,9 +12,9 @@
 
 ## 本地数据对照
 
-下表是 AMD GPU 上各运行三轮的 CAGRA 建图测试。建图列使用中位数，召回列为候选三轮的最低值相对 v15 基线中位数的差。计时范围为 GPU 桥接层的建图调用。
+每组数据在同一 AMD GPU 上运行三轮。建图耗时取 GPU 桥接层建图调用的中位数，Recall@100 差值为优化配置的最低值减去对照配置的中位数。
 
-| 代理数据 | v15/最终版迭代上限 | v15 建图 | 最终版建图 | Recall@100 差值 |
+| 合成数据 | 对照 / 优化迭代上限 | 对照建图 | 优化建图 | Recall@100 差值 |
 | --- | ---: | ---: | ---: | ---: |
 | SIFT 风格 128 维 | 12 / 6 | 6.157 秒 | 4.316 秒 | −0.00306 |
 | 聚类向量 256 维 | 25 / 18 | 10.104 秒 | 8.231 秒 | +0.00006 |
@@ -26,13 +22,9 @@
 
 ## 构建与验证
 
-请在安装了 ROCm、hipVS、seekdb 构建依赖、Python 3（含 NumPy）和 MySQL 客户端的 Linux AMD GPU 环境中运行。赛事提供的 `seekdb-hipvs` 镜像已经包含 GPU 侧依赖。
+在配有 AMD GPU 的 Linux 环境中安装 ROCm、hipVS、seekdb 构建依赖、Python 3（含 NumPy）和 MySQL 客户端。检出当前分支后，在源码根目录运行以下命令。
 
 ```bash
-git clone --single-branch --branch competition/amd-cagra-20 \
-  https://github.com/sunrain-h/seekdb.git seekdb-amd-cagra
-cd seekdb-amd-cagra
-
 src_dir="$PWD"
 bridge_dir="$src_dir/build_hipvs"
 bridge="$bridge_dir/libseekdb_cuvs_bridge.so"
@@ -42,7 +34,7 @@ bash tools/hipvs_bridge/build.sh "$bridge"
 SRC="$src_dir" BRIDGE="$bridge" bash tools/amd_contest/build_seekdb.sh
 ```
 
-端到端脚本默认创建独立的 seekdb 实例，测量 `CREATE VECTOR INDEX` 至首条查询返回的时间，以及后续单条 SQL 查询的 Recall@10、Recall@100 和 QPS。以下示例使用脚本生成的 250,000 条代理向量做本地验证。正式分数由比赛平台以指定提交在评测集上计算。
+端到端脚本创建独立的 seekdb 实例，测量从 `CREATE VECTOR INDEX` 到首条查询返回的时间，以及后续单条 SQL 查询的 Recall@10、Recall@100 和 QPS。以下示例使用 250,000 条合成向量。
 
 ```bash
 run_dir=$(mktemp -d "$src_dir/amd-e2e.XXXXXX")
